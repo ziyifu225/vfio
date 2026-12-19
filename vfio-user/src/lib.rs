@@ -48,6 +48,9 @@ pub enum Command {
     DmaWrite = 12,
     DeviceReset = 13,
     UserDirtyPages = 14,
+    DeviceFeature = 16,
+    MigDataRead = 17,
+    MigDataWrite = 18,
 }
 
 #[allow(dead_code)]
@@ -383,6 +386,213 @@ enum CapabilityError {
 }
 
 impl Client {
+    /// Send `data` and replace it with the reply payload on success.
+    /// Both payloads and `maximum_reply` exclude the protocol header.
+    ///
+    /// See [Header] and [Message sizes].
+    ///
+    /// [Header]: https://www.qemu.org/docs/master/interop/vfio-user.html#header
+    /// [Message sizes]: https://www.qemu.org/docs/master/interop/vfio-user.html#message-sizes
+    fn migration_request(
+        &mut self,
+        command: Command,
+        data: &mut Vec<u8>,
+        maximum_reply: usize,
+    ) -> Result<(), Error> {
+        let header = Header {
+            message_id: self.next_message_id.0,
+            command: command as u16,
+            message_size: u32::try_from(size_of::<Header>() + data.len())
+                .map_err(|_| Error::InvalidInput)?,
+            flags: HeaderFlags::Command as u32,
+            error: 0,
+        };
+        self.next_message_id += Wrapping(1);
+        let mut request = header.as_slice().to_vec();
+        request.extend_from_slice(data);
+        self.stream
+            .write_all(&request)
+            .map_err(Error::StreamWrite)?;
+
+        let mut reply = Header::default();
+        self.stream
+            .read_exact(reply.as_mut_slice())
+            .map_err(Error::StreamRead)?;
+        let length = (reply.message_size as usize)
+            .checked_sub(size_of::<Header>())
+            .filter(|length| *length <= maximum_reply)
+            .ok_or(Error::InvalidInput)?;
+        // Length is already bounded; reuse the existing header and error checks.
+        reply.check_dma_reply(&header, reply.message_size as usize)?;
+        data.resize(length, 0);
+        self.stream.read_exact(data).map_err(Error::StreamRead)?;
+        Ok(())
+    }
+
+    /// Query whether the device supports VFIO migration v2.
+    ///
+    /// Returns `Ok(Some(flags))` with the supported migration capabilities,
+    /// `Ok(None)` when the backend does not support the feature,
+    /// or `Err` on any other failure.
+    pub fn query_migration_support(&mut self) -> Result<Option<u64>, Error> {
+        let feature = vfio_device_feature {
+            argsz: (size_of::<vfio_device_feature>() + size_of::<vfio_device_feature_migration>())
+                as u32,
+            flags: VFIO_DEVICE_FEATURE_GET | VFIO_DEVICE_FEATURE_MIGRATION,
+            ..Default::default()
+        };
+        // GET sends only the feature header; argsz reserves the reply data too.
+        let mut feature_buf = Vec::with_capacity(feature.argsz as usize);
+        feature_buf.extend_from_slice(&feature.argsz.to_ne_bytes());
+        feature_buf.extend_from_slice(&feature.flags.to_ne_bytes());
+        match self.migration_request(
+            Command::DeviceFeature,
+            &mut feature_buf,
+            feature.argsz as usize,
+        ) {
+            Ok(()) => {
+                if feature_buf.len() != feature.argsz as usize
+                    || u32::from_ne_bytes(feature_buf[..size_of::<u32>()].try_into().unwrap())
+                        != feature.argsz
+                {
+                    return Err(Error::InvalidInput);
+                }
+                let flags = u64::from_ne_bytes(
+                    feature_buf[size_of::<vfio_device_feature>()..]
+                        .try_into()
+                        .unwrap(),
+                );
+                Ok(Some(flags))
+            }
+            Err(Error::Backend(e))
+                if matches!(e.raw_os_error(), Some(libc::ENOTTY) | Some(libc::EINVAL)) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Set the device migration state.
+    ///
+    /// Requests a migration-v2 state transition with VFIO_USER_DEVICE_FEATURE.
+    /// The backend completes the transition before sending a successful reply.
+    /// Migration data is transferred over the existing socket: use
+    /// [`Self::read_migration_data_to_end`] in STOP_COPY and
+    /// [`Self::write_migration_data`] in RESUMING. The `data_fd` field is unused.
+    /// Backend errors are propagated to the caller. Replies with an invalid
+    /// payload size or argsz, or a state different from `state`, are rejected.
+    pub fn set_migration_state(&mut self, state: u32) -> Result<(), Error> {
+        let feature = vfio_device_feature {
+            argsz: (size_of::<vfio_device_feature>() + size_of::<vfio_device_feature_mig_state>())
+                as u32,
+            flags: VFIO_DEVICE_FEATURE_SET | VFIO_DEVICE_FEATURE_MIG_DEVICE_STATE,
+            ..Default::default()
+        };
+        let migration_state = vfio_device_feature_mig_state {
+            device_state: state,
+            data_fd: 0,
+        };
+        let mut feature_buf = Vec::with_capacity(feature.argsz as usize);
+        // SAFETY: both C structs are fully initialized and have no padding. The
+        // feature's flexible array is empty; its data follows in migration_state.
+        unsafe {
+            feature_buf.extend_from_slice(std::slice::from_raw_parts(
+                (&feature as *const vfio_device_feature).cast::<u8>(),
+                size_of::<vfio_device_feature>(),
+            ));
+            feature_buf.extend_from_slice(std::slice::from_raw_parts(
+                (&migration_state as *const vfio_device_feature_mig_state).cast::<u8>(),
+                size_of::<vfio_device_feature_mig_state>(),
+            ));
+        }
+        self.migration_request(
+            Command::DeviceFeature,
+            &mut feature_buf,
+            feature.argsz as usize,
+        )?;
+        if feature_buf.len() != feature.argsz as usize {
+            return Err(Error::InvalidInput);
+        }
+        // SAFETY: the length check covers both structs, whose fields accept any
+        // bit pattern. Unaligned reads handle the byte buffer's alignment.
+        let (reply, reply_state) = unsafe {
+            (
+                feature_buf
+                    .as_ptr()
+                    .cast::<vfio_device_feature>()
+                    .read_unaligned(),
+                feature_buf
+                    .as_ptr()
+                    .add(size_of::<vfio_device_feature>())
+                    .cast::<vfio_device_feature_mig_state>()
+                    .read_unaligned(),
+            )
+        };
+        if reply.argsz != feature.argsz || reply_state.device_state != state {
+            return Err(Error::InvalidInput);
+        }
+        Ok(())
+    }
+
+    /// Read the complete opaque migration state in STOP_COPY.
+    ///
+    /// A short VFIO_USER_MIG_DATA_READ reply marks the end of the migration
+    /// data while leaving the socket available for subsequent commands.
+    pub fn read_migration_data_to_end(&mut self) -> Result<Vec<u8>, Error> {
+        const CHUNK_SIZE: usize = default_max_data_xfer_size() as usize;
+        const HEADER_SIZE: usize = size_of::<[u32; 2]>(); // argsz, size
+        const MAX_REPLY: usize = HEADER_SIZE + CHUNK_SIZE;
+
+        let request = [MAX_REPLY as u32, CHUNK_SIZE as u32];
+        let mut buf = Vec::with_capacity(MAX_REPLY);
+        let mut data = Vec::new();
+        loop {
+            buf.clear();
+            buf.extend_from_slice(ByteValued::as_slice(&request));
+            self.migration_request(Command::MigDataRead, &mut buf, MAX_REPLY)?;
+
+            let mut payload = buf.as_slice();
+            let [argsz, size] =
+                <[u32; 2]>::read_exact_from(&mut payload).map_err(|_| Error::InvalidInput)?;
+            let size = size as usize;
+            if size > payload.len() || argsz as usize != HEADER_SIZE + size {
+                return Err(Error::InvalidInput);
+            }
+
+            // Some servers pad the last reply to the requested buffer size.
+            data.extend_from_slice(&payload[..size]);
+            if size < CHUNK_SIZE {
+                return Ok(data);
+            }
+        }
+    }
+
+    /// Write the complete opaque migration state in RESUMING.
+    pub fn write_migration_data(&mut self, data: &[u8]) -> Result<(), Error> {
+        for chunk in data.chunks(default_max_data_xfer_size() as usize) {
+            self.write_migration_data_chunk(chunk)?;
+        }
+        Ok(())
+    }
+
+    fn write_migration_data_chunk(&mut self, data: &[u8]) -> Result<(), Error> {
+        let size = 8usize.checked_add(data.len()).ok_or(Error::InvalidInput)?;
+        let mut data_buf = Vec::with_capacity(size);
+        data_buf.extend_from_slice(
+            &u32::try_from(size)
+                .map_err(|_| Error::InvalidInput)?
+                .to_ne_bytes(),
+        );
+        data_buf.extend_from_slice(
+            &u32::try_from(data.len())
+                .map_err(|_| Error::InvalidInput)?
+                .to_ne_bytes(),
+        );
+        data_buf.extend_from_slice(data);
+        self.migration_request(Command::MigDataWrite, &mut data_buf, 0)
+    }
+
     pub fn new(path: &Path) -> Result<Client, Error> {
         let stream = UnixStream::connect(path).map_err(Error::Connect)?;
 
@@ -1041,7 +1251,10 @@ impl Server {
             | Command::GetRegionIoFds
             | Command::DmaRead
             | Command::DmaWrite
-            | Command::UserDirtyPages => {
+            | Command::UserDirtyPages
+            | Command::DeviceFeature
+            | Command::MigDataRead
+            | Command::MigDataWrite => {
                 return Err(Error::UnsupportedCommand(command));
             }
             Command::Version => {
@@ -1560,7 +1773,14 @@ impl Drop for Server {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+    use std::thread;
     use std::time::Duration;
+    use vfio_bindings::bindings::vfio::{
+        vfio_device_mig_state_VFIO_DEVICE_STATE_RESUMING as VFIO_DEVICE_STATE_RESUMING,
+        vfio_device_mig_state_VFIO_DEVICE_STATE_RUNNING as VFIO_DEVICE_STATE_RUNNING,
+        vfio_device_mig_state_VFIO_DEVICE_STATE_STOP as VFIO_DEVICE_STATE_STOP,
+        vfio_device_mig_state_VFIO_DEVICE_STATE_STOP_COPY as VFIO_DEVICE_STATE_STOP_COPY,
+    };
 
     fn client_pair() -> (Client, UnixStream) {
         let (stream, peer) = UnixStream::pair().unwrap();
@@ -1577,6 +1797,296 @@ mod tests {
             regions: Vec::new(),
         };
         (client, peer)
+    }
+
+    fn receive_request(stream: &mut UnixStream) -> Option<(Header, Vec<u8>)> {
+        let mut header = Header::default();
+        if stream.read_exact(header.as_mut_slice()).is_err() {
+            return None;
+        }
+        let mut data = vec![0; header.message_size as usize - size_of::<Header>()];
+        stream.read_exact(&mut data).unwrap();
+        Some((header, data))
+    }
+
+    fn migration_reply(stream: &mut UnixStream, request: Header, data: &[u8]) {
+        let header = Header {
+            flags: HeaderFlags::Reply as u32,
+            message_size: (size_of::<Header>() + data.len()) as u32,
+            ..request
+        };
+        let mut response = header.as_slice().to_vec();
+        response.extend_from_slice(data);
+        stream.write_all(&response).unwrap();
+    }
+
+    #[test]
+    fn migration_request_updates_buffer_in_place() {
+        for reply in [vec![], vec![9, 8], vec![9, 8, 7, 6]] {
+            let (mut client, mut server) = client_pair();
+            let expected = reply.clone();
+            let worker = thread::spawn(move || {
+                let (header, data) = receive_request(&mut server).unwrap();
+                assert_eq!(header.command, Command::DeviceFeature as u16);
+                assert_eq!(data, [1, 2, 3]);
+                migration_reply(&mut server, header, &reply);
+            });
+            let mut data = vec![1, 2, 3];
+            client
+                .migration_request(Command::DeviceFeature, &mut data, 4)
+                .unwrap();
+            assert_eq!(data, expected);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn query_migration_support_capabilities() {
+        for flags in [
+            0,
+            u64::from(VFIO_MIGRATION_STOP_COPY),
+            u64::from(VFIO_MIGRATION_STOP_COPY | VFIO_MIGRATION_PRE_COPY) | (1 << 63),
+        ] {
+            let (mut client, mut server) = client_pair();
+            let worker = thread::spawn(move || {
+                let (header, data) = receive_request(&mut server).unwrap();
+                assert_eq!(header.command, Command::DeviceFeature as u16);
+                assert_eq!(data.len(), 8);
+                assert_eq!(u32::from_ne_bytes(data[..4].try_into().unwrap()), 16);
+                let request_flags = VFIO_DEVICE_FEATURE_GET | VFIO_DEVICE_FEATURE_MIGRATION;
+                assert_eq!(
+                    u32::from_ne_bytes(data[4..8].try_into().unwrap()),
+                    request_flags
+                );
+                let mut reply = 16u32.to_ne_bytes().to_vec();
+                reply.extend_from_slice(&request_flags.to_ne_bytes());
+                reply.extend_from_slice(&flags.to_ne_bytes());
+                migration_reply(&mut server, header, &reply);
+            });
+            assert_eq!(client.query_migration_support().unwrap(), Some(flags));
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn query_migration_support_handles_backend_errors() {
+        for errno in [libc::ENOTTY, libc::EINVAL, libc::EIO] {
+            let (mut client, mut server) = client_pair();
+            let worker = thread::spawn(move || {
+                let (request, _) = receive_request(&mut server).unwrap();
+                let reply = Header {
+                    flags: HeaderFlags::Reply as u32 | HeaderFlags::Error as u32,
+                    message_size: size_of::<Header>() as u32,
+                    error: errno as u32,
+                    ..request
+                };
+                server.write_all(reply.as_slice()).unwrap();
+            });
+            let result = client.query_migration_support();
+            if errno == libc::EIO {
+                assert!(
+                    matches!(result, Err(Error::Backend(e)) if e.raw_os_error() == Some(errno))
+                );
+            } else {
+                assert!(matches!(result, Ok(None)));
+            }
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn query_migration_support_rejects_invalid_replies() {
+        for (length, argsz) in [(0, 0), (8, 16), (15, 16), (16, 8), (16, 24), (24, 24)] {
+            let (mut client, mut server) = client_pair();
+            let worker = thread::spawn(move || {
+                let (header, _) = receive_request(&mut server).unwrap();
+                let mut reply = vec![0; length];
+                if length >= 4 {
+                    reply[..4].copy_from_slice(&u32::to_ne_bytes(argsz));
+                }
+                migration_reply(&mut server, header, &reply);
+            });
+            assert!(matches!(
+                client.query_migration_support(),
+                Err(Error::InvalidInput)
+            ));
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn migration_data_read_to_end_preserves_backend_errors() {
+        for errno in [libc::EIO, libc::EINVAL] {
+            let (mut client, mut server) = client_pair();
+            let worker = thread::spawn(move || {
+                let (request, _) = receive_request(&mut server).unwrap();
+                let reply = Header {
+                    flags: HeaderFlags::Reply as u32 | HeaderFlags::Error as u32,
+                    message_size: size_of::<Header>() as u32,
+                    error: errno as u32,
+                    ..request
+                };
+                server.write_all(reply.as_slice()).unwrap();
+            });
+            let error = client.read_migration_data_to_end().unwrap_err();
+            assert!(matches!(error, Error::Backend(e) if e.raw_os_error() == Some(errno)));
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn migration_transfers_empty_partial_and_exact_chunks() {
+        let chunk_size = default_max_data_xfer_size() as usize;
+        for (size, padded) in [0, chunk_size, 2 * chunk_size, 2 * chunk_size + 17]
+            .into_iter()
+            .flat_map(|size| [(size, false), (size, true)])
+        {
+            let (mut client, mut server) = client_pair();
+            server
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let expected: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let blob = expected.clone();
+            let worker = thread::spawn(move || {
+                let mut state = VFIO_DEVICE_STATE_RUNNING;
+                let mut position = 0;
+                let mut imported = Vec::new();
+                let mut transitions = Vec::new();
+                while let Some((header, data)) = receive_request(&mut server) {
+                    let mut response = Vec::new();
+                    match header.command {
+                        16 => {
+                            let flags = u32::from_ne_bytes(data[4..8].try_into().unwrap());
+                            match flags & VFIO_DEVICE_FEATURE_MASK {
+                                VFIO_DEVICE_FEATURE_MIGRATION => {
+                                    response.extend_from_slice(&16u32.to_ne_bytes());
+                                    response.extend_from_slice(&flags.to_ne_bytes());
+                                    response.extend_from_slice(
+                                        &u64::from(VFIO_MIGRATION_STOP_COPY).to_ne_bytes(),
+                                    );
+                                }
+                                VFIO_DEVICE_FEATURE_MIG_DEVICE_STATE => {
+                                    state = u32::from_ne_bytes(data[8..12].try_into().unwrap());
+                                    transitions.push(state);
+                                    response = data;
+                                }
+                                _ => panic!("Unexpected feature, including DMA logging"),
+                            }
+                        }
+                        17 => {
+                            assert_eq!(state, VFIO_DEVICE_STATE_STOP_COPY);
+                            let requested =
+                                u32::from_ne_bytes(data[4..8].try_into().unwrap()) as usize;
+                            assert_eq!(requested, chunk_size);
+                            let count = requested.min(blob.len() - position);
+                            response.extend_from_slice(&((8 + count) as u32).to_ne_bytes());
+                            response.extend_from_slice(&(count as u32).to_ne_bytes());
+                            response.extend_from_slice(&blob[position..position + count]);
+                            if padded {
+                                response.resize(8 + requested, 0);
+                            }
+                            position += count;
+                        }
+                        18 => {
+                            assert_eq!(state, VFIO_DEVICE_STATE_RESUMING);
+                            assert_eq!(data.len() - 8, chunk_size.min(blob.len() - imported.len()));
+                            imported.extend_from_slice(&data[8..]);
+                        }
+                        _ => panic!("Unexpected VFIO-user command"),
+                    }
+                    migration_reply(&mut server, header, &response);
+                }
+                (imported, transitions)
+            });
+            assert_eq!(
+                client.query_migration_support().unwrap(),
+                Some(u64::from(VFIO_MIGRATION_STOP_COPY))
+            );
+            client.set_migration_state(VFIO_DEVICE_STATE_STOP).unwrap();
+            client
+                .set_migration_state(VFIO_DEVICE_STATE_STOP_COPY)
+                .unwrap();
+            let blob = client.read_migration_data_to_end().unwrap();
+            assert_eq!(blob, expected);
+            client.set_migration_state(VFIO_DEVICE_STATE_STOP).unwrap();
+            client
+                .set_migration_state(VFIO_DEVICE_STATE_RESUMING)
+                .unwrap();
+            client.write_migration_data(&blob).unwrap();
+            client.set_migration_state(VFIO_DEVICE_STATE_STOP).unwrap();
+            client
+                .set_migration_state(VFIO_DEVICE_STATE_RUNNING)
+                .unwrap();
+            client.shutdown().unwrap();
+            let (imported, transitions) = worker.join().unwrap();
+            assert_eq!(imported, expected);
+            assert_eq!(transitions, [1, 3, 1, 4, 1, 2]);
+        }
+    }
+
+    #[test]
+    fn migration_rejects_mismatched_and_oversized_reply_headers() {
+        for fault in 0..5 {
+            let (mut client, mut server) = client_pair();
+            let worker = thread::spawn(move || {
+                let (request, _) = receive_request(&mut server).unwrap();
+                let mut response = Header {
+                    flags: HeaderFlags::Reply as u32,
+                    message_size: 24,
+                    ..request
+                };
+                match fault {
+                    0 => response.message_id = response.message_id.wrapping_add(1),
+                    1 => response.command = 16,
+                    2 => response.message_size = u32::MAX,
+                    3 => response.message_size = 0,
+                    _ => {
+                        response.flags |= HeaderFlags::Error as u32;
+                        response.error = libc::EINVAL as u32;
+                    }
+                }
+                server.write_all(response.as_slice()).unwrap();
+            });
+            let error = client.read_migration_data_to_end().unwrap_err();
+            assert!(matches!(error, Error::InvalidInput));
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn migration_ignores_errno_without_error_flag() {
+        let (mut client, mut peer) = client_pair();
+        let worker = thread::spawn(move || {
+            let (request, data) = receive_request(&mut peer).unwrap();
+            let header = Header {
+                flags: HeaderFlags::Reply as u32,
+                message_size: (size_of::<Header>() + data.len()) as u32,
+                error: libc::EINVAL as u32,
+                ..request
+            };
+            peer.write_all(header.as_slice()).unwrap();
+            peer.write_all(&data).unwrap();
+        });
+        client.set_migration_state(VFIO_DEVICE_STATE_STOP).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn migration_propagates_backend_errors() {
+        let (mut client, mut server) = client_pair();
+        let worker = thread::spawn(move || {
+            let (request, _) = receive_request(&mut server).unwrap();
+            let response = Header {
+                flags: HeaderFlags::Reply as u32 | HeaderFlags::Error as u32,
+                message_size: size_of::<Header>() as u32,
+                error: libc::EIO as u32,
+                ..request
+            };
+            server.write_all(response.as_slice()).unwrap();
+        });
+        let error = client.set_migration_state(1).unwrap_err();
+        assert!(matches!(error, Error::Backend(e) if e.raw_os_error() == Some(libc::EIO)));
+        worker.join().unwrap();
     }
 
     #[test]
