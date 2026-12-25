@@ -54,9 +54,8 @@ pub enum Command {
     MigDataWrite = 18,  // write serialized device state (RESUMING)
 }
 
-// vfio-user migration-v2 wire constants. The eight device-state values are absent from vfio-bindings
-// (kernel ioctl bindings), so they are defined here; the capability flags are u64 to match the
-// `vfio_user_device_feature_migration.flags` wire field. Values match libvfio-user include/vfio-user.h.
+// vfio-user migration-v2 wire constants.
+// Capability flags are u64 to match the vfio_user_device_feature_migration.flags wire field.
 /// Device migration states (the v2 FSM), shared by backends and clients.
 pub const VFIO_DEVICE_STATE_ERROR: u32 = 0;
 pub const VFIO_DEVICE_STATE_STOP: u32 = 1;
@@ -731,6 +730,21 @@ impl Client {
         .ok_or(Error::InvalidInput)?
         .flags)
     }
+
+    /// Query migration support, requiring the STOP_COPY capability.
+    /// Returns `None` if STOP_COPY is absent or the backend reports ENOTTY/EINVAL.
+    pub fn query_migration_support(&mut self) -> Result<Option<u64>, Error> {
+        match self.query_migration() {
+            Ok(flags) => Ok((flags & VFIO_MIGRATION_STOP_COPY != 0).then_some(flags)),
+            Err(Error::RemoteError(errno))
+                if errno == libc::ENOTTY as u32 || errno == libc::EINVAL as u32 =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Transition the device to a VFIO_DEVICE_STATE_* value.
     pub fn set_device_state(&mut self, state: u32) -> Result<(), Error> {
         let st = FeatureMigState {
@@ -897,6 +911,30 @@ impl Client {
         }
         if reply.flags & HeaderFlags::Error as u32 != 0 || reply.error != 0 {
             return Err(Error::RemoteError(reply.error));
+        }
+        Ok(())
+    }
+
+    /// Read the complete opaque migration state in STOP_COPY.
+    ///
+    /// A short VFIO_USER_MIG_DATA_READ reply marks the end of the migration
+    /// data while leaving the socket available for subsequent commands.
+    pub fn read_migration_data_to_end(&mut self) -> Result<Vec<u8>, Error> {
+        let mut blob = Vec::new();
+        let mut buf = vec![0u8; default_max_data_xfer_size() as usize];
+        loop {
+            let n = self.read_migration_data(&mut buf)?;
+            blob.extend_from_slice(&buf[..n]);
+            if n < buf.len() {
+                return Ok(blob);
+            }
+        }
+    }
+
+    /// Write the complete opaque migration state in RESUMING.
+    pub fn write_migration_data_to_end(&mut self, data: &[u8]) -> Result<(), Error> {
+        for chunk in data.chunks(default_max_data_xfer_size() as usize) {
+            self.write_migration_data(chunk)?;
         }
         Ok(())
     }
